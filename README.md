@@ -86,6 +86,43 @@ GRUB is the bootloader to load the kernel into memory and start the operating sy
 
 6. The loader places 0xCAFEBABE into EAX and enters an infinite loop.
 
+### Keyboard interrupt handling
+
+```c
+if (interrupt == INTERRUPTS_KEYBOARD) {
+    while (inb(0x64) & 1) {
+        u8int scan = keyboard_read_scan_code();
+
+        if (!(scan & 0x80)) {
+            u8int ascii = keyboard_scan_code_to_ascii(scan);
+
+            if (ascii == '\b') {
+                fb_backspace();
+                buffer_put(ascii);
+            } else if (ascii == '\n') {
+                fb_newline();
+                buffer_put(ascii);
+            } else if (ascii != 0) {
+                fb_write_char(ascii);
+                buffer_put(ascii);
+            }
+        }
+    }
+
+    pic_acknowledge(interrupt);
+}
+```
+
+The interrupt handler checks whether the interrupt received is keyboard interrupt 33. The while loop checks whether keyboard data is available before reading the scan code.
+
+The program ignores key releases by checking bit 7 of the scan code. The scan code is then converted into an ASCII character.
+
+If the character is a backspace, the previous character is removed from the screen. If the character is a newline, the cursor moves to the next line. Regular characters are displayed using the framebuffer driver.
+
+The buffer_put function stores the characters in the input buffer so they can be retrieved later.
+
+Finally, pic_acknowledge informs the Programmable Interrupt Controller that the interrupt has been handled.
+
 Testing Task 1
 
 The operating system was built using the Makefile and successfully booted in QEMU.
@@ -177,6 +214,83 @@ subtract_two
 
 The Makefile was also updated to compile the C file using GCC and link the resulting object file with the assembly object file to create the kernel.elf.
 
+### Circular input buffer
+
+```c
+static void buffer_put(u8int c)
+{
+    u32int next = (buffer_head + 1) % INPUT_BUFFER_SIZE;
+
+    if (next != buffer_tail) {
+        input_buffer[buffer_head] = c;
+        buffer_head = next;
+    }
+}
+```
+
+The circular buffer uses two variables called buffer_head and buffer_tail. The head represents where the next character will be stored, while the tail represents where the next character will be retrieved.
+
+The modulus operator allows the buffer to return to the beginning when it reaches the end of the allocated memory.
+
+If the next position is equal to buffer_tail, the buffer is full and the new character is not stored. This prevents unread characters from being overwritten.
+
+### Retrieving characters using getc()
+
+```c
+int getc(void)
+{
+    int result;
+
+    disable_hardware_interrupts();
+
+    if (buffer_head == buffer_tail) {
+        enable_hardware_interrupts();
+        return -1;
+    }
+
+    result = input_buffer[buffer_tail];
+    buffer_tail = (buffer_tail + 1) % INPUT_BUFFER_SIZE;
+
+    enable_hardware_interrupts();
+    return result;
+}
+```
+
+The getc function retrieves and removes a character from the input buffer. If the head and tail are equal, the buffer is empty and the function returns -1.
+
+Hardware interrupts are temporarily disabled while accessing the buffer to prevent the keyboard interrupt handler from modifying the buffer during this operation.
+
+Once the character has been retrieved, hardware interrupts are enabled again and the character is returned.
+
+### Reading a line using readline()
+
+```c
+if (c == '\n') {
+    buffer[index] = '\0';
+    return index;
+}
+
+if (c == '\b') {
+    if (index > 0)
+        index--;
+    continue;
+}
+
+if (index < size - 1) {
+    buffer[index++] = (char)c;
+}
+```
+
+The readline function repeatedly calls getc to retrieve characters from the input buffer. If getc returns -1, the function waits until keyboard input becomes available.
+
+When the Enter key is pressed, a null terminator is added to the end of the string and the number of characters entered is returned.
+
+Backspace decreases the index by one, provided that the index is greater than zero.
+
+The function checks that the index is less than size - 1 before storing another character. This prevents a buffer overflow and reserves space for the null terminator.
+
+The function also returns -1 if an invalid buffer or buffer size is provided.
+
 Testing Task 2
 
 The operating system was built successfully, QEMU was used to boot the ISO and GRUB recognised the kernel.
@@ -203,7 +317,7 @@ The framebuffer uses the video memory to display an output onto the screen, the 
 
 Each character contains two bytes, the first byte stores the character and the second byte stores the colour which includes the foreground and the background colour.
 
-For example writing the value of 0x0f41 to the framebuffer displays the letter A on a white background.
+For example, writing the value 0X0F41 to the framebudder displays the letter A in white text on a black background, the lower byte (0x41) represents the ASCII character A, while the upper byte (0x0F) represents the foreground and background colours.
 
 The framebuffer.c file contains the functions used to control the frambuffer, the address of the framebuffer and the dimensions are defined at the beginning of the C file.
 
@@ -439,6 +553,80 @@ If the user enters a command that doesnt exist then the terminal will display an
 
 I updated kernel.c to call terminal_run()
 after initialising the interrupt system.
+
+### Command table
+
+```c
+struct command {
+    const char *name;
+    void (*function)(char *args);
+};
+
+static struct command commands[] = {
+    {"help", command_help},
+    {"echo", command_echo},
+    {"clear", command_clear},
+    {"version", command_version}
+};
+```
+
+The command structure stores the name of each command and a function pointer to its associated function. The command table allows the operating system to look up and execute commands without requiring a separate conditional statement for every command.
+
+Additional commands can be implemented by creating a new function and adding it to the command table.
+
+### Command processing
+
+```c
+while (*args && *args != ' ')
+    args++;
+
+if (*args == ' ') {
+    *args = '\0';
+    args++;
+    while (*args == ' ')
+        args++;
+}
+
+if (command[0] == '\0')
+    return;
+```
+
+The process_command function separates the command from its arguments by searching for the first space in the input string. A null terminator is inserted to separate the command name from the arguments.
+
+If the user enters an empty command, the function returns without executing anything.
+
+```c
+for (unsigned int i = 0;
+     i < sizeof(commands) / sizeof(commands[0]);
+     i++)
+{
+    if (str_equal(command, commands[i].name)) {
+        commands[i].function(args);
+        return;
+    }
+}
+```
+
+The for loop searches through the command table and compares the entered command with each available command. If a match is found, the associated function is executed using the function pointer.
+
+If no matching command is found, an unknown command message is displayed.
+
+### Terminal loop
+
+```c
+while (1) {
+    fb_write("myos> ");
+
+    int length = readline(line, sizeof(line));
+
+    if (length >= 0)
+        process_command(line);
+}
+```
+
+The terminal uses an infinite loop to continuously display a prompt and accept keyboard input. The readline function retrieves the input using the input buffer implemented in Task 2.
+
+Once the user presses Enter, the command is processed and the prompt is displayed again, allowing the user to enter another command.
 
 ![alt text](screenshots/part2-task3-command-testing.png)
 ![alt text](screenshots/task3-build.png)
